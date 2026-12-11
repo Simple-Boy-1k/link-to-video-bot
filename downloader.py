@@ -8,7 +8,8 @@ import requests
 import yt_dlp
 from bs4 import BeautifulSoup
 
-os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/app/.pw-browsers")
+import sys
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pw-browsers")
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -74,6 +75,8 @@ def sniff_with_chromium(page_url: str):
     captured = []
     cookie_str = ""
     with sync_playwright() as p:
+        if not os.path.exists(p.chromium.executable_path):
+            subprocess.run([sys.executable, "-m", "playwright", "install", "chromium", "--only-shell"], check=True)
         browser = p.chromium.launch(
             headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio"],
