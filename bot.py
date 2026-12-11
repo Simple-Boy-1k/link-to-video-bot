@@ -92,6 +92,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             os.remove(fpath)
 
 def main():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
