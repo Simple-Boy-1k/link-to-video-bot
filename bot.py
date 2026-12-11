@@ -1,8 +1,13 @@
 import os
 import re
+import html
 import uuid
 import asyncio
+import subprocess
+from urllib.parse import urljoin
+import requests
 import yt_dlp
+from bs4 import BeautifulSoup
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 
@@ -13,11 +18,15 @@ OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "Sarkar_owner1k").lstrip("@")
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 URL_STORE = {}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[InlineKeyboardButton("Owner", url=f"https://t.me/{OWNER_USERNAME}")]]
     await update.message.reply_text(
-        "Koi bhi video link bhejein (Instagram, Facebook, YouTube, ya website).\nMain Video (MP4) ya Audio (MP3) download karke dunga.",
+        "Koi bhi link bhejein (Instagram, Facebook, ShareChat, YouTube, ya koi bhi Chrome website).\nMain Video (MP4) ya Audio (MP3) download karke dunga.",
         reply_markup=InlineKeyboardMarkup(kb),
     )
 
@@ -40,17 +49,72 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     await update.message.reply_text("Format chunein:", reply_markup=InlineKeyboardMarkup(kb))
 
+def scrape_direct_video(page_url: str) -> str:
+    resp = requests.get(page_url, headers=HEADERS, timeout=15, allow_redirects=True)
+    ctype = resp.headers.get("Content-Type", "").lower()
+    if "video/" in ctype or "audio/" in ctype:
+        return resp.url
+    raw = resp.text
+    soup = BeautifulSoup(raw, "html.parser")
+    for prop in ["og:video", "og:video:secure_url", "og:video:url", "twitter:player:stream"]:
+        tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
+        if tag and tag.get("content"):
+            return urljoin(resp.url, html.unescape(tag["content"]))
+    for tag in soup.find_all(["video", "source"]):
+        src = tag.get("src")
+        if src and not src.startswith("blob:"):
+            return urljoin(resp.url, html.unescape(src))
+    cleaned = raw.replace("\\/", "/").replace("\\u0026", "&")
+    m = re.search(r'https?://[^\s"\'<>\\]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\]*)?', cleaned)
+    if m:
+        return m.group(0)
+    raise ValueError("Is webpage par koi direct video link nahi mila.")
+
 def download_media(url: str, mode: str, uid: str) -> str:
     out = os.path.join(DOWNLOAD_DIR, f"{uid}.%(ext)s")
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"}
+    base_opts = {
+        "outtmpl": out,
+        "noplaylist": True,
+        "quiet": True,
+        "http_headers": HEADERS,
+        "geo_bypass": True,
+    }
     if mode == "vid":
-        opts = {"format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", "outtmpl": out, "merge_output_format": "mp4", "noplaylist": True, "quiet": True, "http_headers": headers}
+        base_opts.update({"format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best", "merge_output_format": "mp4"})
     else:
-        opts = {"format": "bestaudio/best", "outtmpl": out, "noplaylist": True, "quiet": True, "http_headers": headers, "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        fname = ydl.prepare_filename(info)
-        return os.path.splitext(fname)[0] + ".mp3" if mode == "aud" else fname
+        base_opts.update({"format": "bestaudio/best", "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]})
+
+    # Layer 1 & 2: yt-dlp normal + generic web extractor
+    for generic in (False, True):
+        try:
+            opts = dict(base_opts)
+            if generic:
+                opts["force_generic_extractor"] = True
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                fname = ydl.prepare_filename(info)
+                return os.path.splitext(fname)[0] + ".mp3" if mode == "aud" else fname
+        except Exception:
+            continue
+
+    # Layer 3 & 4: Direct Website Scraper + FFmpeg
+    media_url = scrape_direct_video(url)
+    raw_mp4 = os.path.join(DOWNLOAD_DIR, f"{uid}.mp4")
+    if ".m3u8" in media_url:
+        subprocess.run(["ffmpeg", "-y", "-i", media_url, "-c", "copy", raw_mp4], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        with requests.get(media_url, headers=HEADERS, stream=True, timeout=30) as r:
+            r.raise_for_status()
+            with open(raw_mp4, "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+    if mode == "aud":
+        mp3_path = os.path.join(DOWNLOAD_DIR, f"{uid}.mp3")
+        subprocess.run(["ffmpeg", "-y", "-i", raw_mp4, "-vn", "-ab", "192k", mp3_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.remove(raw_mp4)
+        return mp3_path
+    return raw_mp4
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -86,7 +150,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.message.reply_audio(audio=f, caption=f"Downloaded via @{OWNER_USERNAME}")
         await q.delete_message()
     except Exception as e:
-        await q.edit_message_text(f"Error: {str(e)[:200]}")
+        await q.edit_message_text(f"Download fail: {str(e)[:200]}")
     finally:
         if fpath and os.path.exists(fpath):
             os.remove(fpath)
