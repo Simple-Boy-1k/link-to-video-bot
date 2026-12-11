@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import html
 import subprocess
@@ -8,34 +9,90 @@ import requests
 import yt_dlp
 from bs4 import BeautifulSoup
 
+try:
+    from curl_cffi import requests as cffi_requests
+except Exception:
+    cffi_requests = None
+
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
-    "Accept-Language": "en-US,en;q=0.9",
-}
+USER_AGENTS = [
+    "TelegramBot (like TwitterBot)",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "WhatsApp/2.23.20.0 A",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+]
 
-def scrape_direct_video(page_url: str) -> str:
-    resp = requests.get(page_url, headers=HEADERS, timeout=20, allow_redirects=True)
-    ctype = resp.headers.get("Content-Type", "").lower()
-    if "video/" in ctype or "audio/" in ctype:
-        return resp.url
-    raw = resp.text
+def fetch_html(url: str, ua: str):
+    headers = {"User-Agent": ua, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9"}
+    if cffi_requests:
+        try:
+            r = cffi_requests.get(url, headers=headers, impersonate="chrome", timeout=20, allow_redirects=True)
+            return r.url, r.headers.get("Content-Type", ""), r.text
+        except Exception:
+            pass
+    r = requests.get(url, headers=headers, timeout=20, allow_redirects=True)
+    return r.url, r.headers.get("Content-Type", ""), r.text
+
+def extract_from_html(base_url: str, raw: str) -> str:
     soup = BeautifulSoup(raw, "html.parser")
     for prop in ["og:video", "og:video:secure_url", "og:video:url", "twitter:player:stream"]:
         tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
         if tag and tag.get("content"):
-            return urljoin(resp.url, html.unescape(tag["content"]))
+            val = html.unescape(tag["content"]).strip()
+            if val.startswith("http"):
+                return urljoin(base_url, val)
+
     for tag in soup.find_all(["video", "source"]):
-        src = tag.get("src")
+        src = tag.get("src") or tag.get("data-src")
         if src and not src.startswith("blob:"):
-            return urljoin(resp.url, html.unescape(src))
-    cleaned = raw.replace("\\/", "/").replace("\\u0026", "&")
-    m = re.search(r'https?://[^\s"\'<>\\]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\]*)?', cleaned)
-    if m:
-        return m.group(0)
-    raise ValueError("Is link par koi video stream nahi mili.")
+            return urljoin(base_url, html.unescape(src).strip())
+
+    cleaned = html.unescape(raw).replace("\\/", "/").replace("\\u0026", "&").replace("\\u003d", "=")
+    patterns = [
+        r'"contentUrl"\s*:\s*"(https?://[^"]+)"',
+        r'"video_url"\s*:\s*"(https?://[^"]+)"',
+        r'"videoUrl"\s*:\s*"(https?://[^"]+)"',
+        r'"playable_url(?:_quality_hd)?"\s*:\s*"(https?://[^"]+)"',
+        r'"media_url"\s*:\s*"(https?://[^"]+\.(?:mp4|m3u8)[^"]*)"',
+        r'(https?://[^\s"\'<>\\]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\]*)?)',
+    ]
+    for pat in patterns:
+        for m in re.findall(pat, cleaned):
+            if not any(x in m.lower() for x in (".js", ".css", ".png", ".jpg", ".svg", "doubleclick")):
+                return m
+    return ""
+
+def scrape_direct_video(page_url: str) -> str:
+    iframes = []
+    for ua in USER_AGENTS:
+        try:
+            final_url, ctype, raw = fetch_html(page_url, ua)
+            if "video/" in ctype.lower() or "audio/" in ctype.lower():
+                return final_url
+            found = extract_from_html(final_url, raw)
+            if found:
+                return found
+            soup = BeautifulSoup(raw, "html.parser")
+            for fr in soup.find_all("iframe", src=True):
+                src = urljoin(final_url, fr["src"])
+                if src.startswith("http") and src not in iframes:
+                    iframes.append(src)
+        except Exception:
+            continue
+
+    for iframe_url in iframes[:3]:
+        try:
+            final_url, ctype, raw = fetch_html(iframe_url, USER_AGENTS[-1])
+            if "video/" in ctype.lower():
+                return final_url
+            found = extract_from_html(final_url, raw)
+            if found:
+                return found
+        except Exception:
+            continue
+    raise ValueError("Website ne video stream block kar rakhi hai.")
 
 def download_media(url: str, mode: str, quality: str, uid: str, on_progress) -> str:
     out = os.path.join(DOWNLOAD_DIR, f"{uid}.%(ext)s")
@@ -66,7 +123,7 @@ def download_media(url: str, mode: str, quality: str, uid: str, on_progress) -> 
         "outtmpl": out,
         "noplaylist": True,
         "quiet": True,
-        "http_headers": HEADERS,
+        "http_headers": {"User-Agent": USER_AGENTS[-1], "Referer": url},
         "geo_bypass": True,
         "progress_hooks": [hook],
     }
@@ -90,11 +147,14 @@ def download_media(url: str, mode: str, quality: str, uid: str, on_progress) -> 
     on_progress(25, "deep scanning webpage", "--", "--")
     media_url = scrape_direct_video(url)
     raw_mp4 = os.path.join(DOWNLOAD_DIR, f"{uid}.mp4")
+    dl_headers = {"User-Agent": USER_AGENTS[-1], "Referer": url}
+
     if ".m3u8" in media_url:
         on_progress(50, "recording stream", "--", "--")
-        subprocess.run(["ffmpeg", "-y", "-i", media_url, "-c", "copy", raw_mp4], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        hdr_str = f"User-Agent: {USER_AGENTS[-1]}\r\nReferer: {url}\r\n"
+        subprocess.run(["ffmpeg", "-y", "-headers", hdr_str, "-i", media_url, "-c", "copy", raw_mp4], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        with requests.get(media_url, headers=HEADERS, stream=True, timeout=60) as r:
+        with requests.get(media_url, headers=dl_headers, stream=True, timeout=60) as r:
             r.raise_for_status()
             total = int(r.headers.get("Content-Length", 0))
             done = 0
