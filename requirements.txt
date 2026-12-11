@@ -3,3 +3,4 @@ yt-dlp[default]
 curl-cffi
 requests
 beautifulsoup4
+playwright

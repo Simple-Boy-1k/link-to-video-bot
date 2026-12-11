@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+export PLAYWRIGHT_BROWSERS_PATH=/app/.pw-browsers
+playwright install chromium --only-shell || true

@@ -1,6 +1,5 @@
 import os
 import re
-import json
 import time
 import html
 import subprocess
@@ -9,19 +8,26 @@ import requests
 import yt_dlp
 from bs4 import BeautifulSoup
 
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/app/.pw-browsers")
+
 try:
     from curl_cffi import requests as cffi_requests
 except Exception:
     cffi_requests = None
 
+try:
+    from playwright.sync_api import sync_playwright
+except Exception:
+    sync_playwright = None
+
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
+MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 USER_AGENTS = [
+    MOBILE_UA,
     "TelegramBot (like TwitterBot)",
     "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-    "WhatsApp/2.23.20.0 A",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
 ]
 
 def fetch_html(url: str, ua: str):
@@ -52,10 +58,8 @@ def extract_from_html(base_url: str, raw: str) -> str:
     cleaned = html.unescape(raw).replace("\\/", "/").replace("\\u0026", "&").replace("\\u003d", "=")
     patterns = [
         r'"contentUrl"\s*:\s*"(https?://[^"]+)"',
-        r'"video_url"\s*:\s*"(https?://[^"]+)"',
-        r'"videoUrl"\s*:\s*"(https?://[^"]+)"',
+        r'"(?:video_url|videoUrl|playbackUrl|akamaiUrl|streamUrl)"\s*:\s*"(https?://[^"]+)"',
         r'"playable_url(?:_quality_hd)?"\s*:\s*"(https?://[^"]+)"',
-        r'"media_url"\s*:\s*"(https?://[^"]+\.(?:mp4|m3u8)[^"]*)"',
         r'(https?://[^\s"\'<>\\]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\]*)?)',
     ]
     for pat in patterns:
@@ -64,35 +68,95 @@ def extract_from_html(base_url: str, raw: str) -> str:
                 return m
     return ""
 
-def scrape_direct_video(page_url: str) -> str:
-    iframes = []
+def sniff_with_chromium(page_url: str):
+    if not sync_playwright:
+        return "", {}
+    captured = []
+    cookie_str = ""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio"],
+        )
+        try:
+            ctx = browser.new_context(user_agent=MOBILE_UA, viewport={"width": 412, "height": 915})
+            page = ctx.new_page()
+
+            def on_req(req):
+                u = req.url
+                if re.search(r"\.(?:mp4|m3u8|mpd)(?:\?|$)|videoplayback|mime=video", u, re.I):
+                    if not any(x in u.lower() for x in (".js", ".css", ".png", ".jpg", "analytics")):
+                        captured.append((u, dict(req.headers)))
+
+            def on_res(res):
+                try:
+                    ct = res.headers.get("content-type", "").lower()
+                    if any(k in ct for k in ("video/", "mpegurl", "dash+xml")):
+                        captured.append((res.url, dict(res.request.headers)))
+                except Exception:
+                    pass
+
+            page.on("request", on_req)
+            page.on("response", on_res)
+            page.goto(page_url, wait_until="domcontentloaded", timeout=25000)
+
+            for _ in range(8):
+                if captured:
+                    break
+                page.wait_for_timeout(1000)
+                try:
+                    dom_src = page.evaluate("""() => {
+                        const v = document.querySelector('video, source');
+                        if (!v) return '';
+                        const s = v.currentSrc || v.src || '';
+                        return s.startsWith('http') ? s : '';
+                    }""")
+                    if dom_src:
+                        captured.append((dom_src, {"user-agent": MOBILE_UA, "referer": page.url}))
+                        break
+                except Exception:
+                    pass
+
+            cookies = ctx.cookies()
+            if cookies:
+                cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+        finally:
+            browser.close()
+
+    if captured:
+        best_url, req_hdrs = captured[0]
+        for u, h in captured:
+            if ".mp4" in u.lower() or ".m3u8" in u.lower():
+                best_url, req_hdrs = u, h
+                break
+        hdrs = {
+            "User-Agent": req_hdrs.get("user-agent", MOBILE_UA),
+            "Referer": req_hdrs.get("referer", page_url),
+        }
+        if cookie_str:
+            hdrs["Cookie"] = cookie_str
+        return best_url, hdrs
+    return "", {}
+
+def scrape_direct_video(page_url: str, on_progress):
+    on_progress(20, "scanning webpage code", "--", "--")
     for ua in USER_AGENTS:
         try:
             final_url, ctype, raw = fetch_html(page_url, ua)
             if "video/" in ctype.lower() or "audio/" in ctype.lower():
-                return final_url
+                return final_url, {"User-Agent": ua, "Referer": page_url}
             found = extract_from_html(final_url, raw)
             if found:
-                return found
-            soup = BeautifulSoup(raw, "html.parser")
-            for fr in soup.find_all("iframe", src=True):
-                src = urljoin(final_url, fr["src"])
-                if src.startswith("http") and src not in iframes:
-                    iframes.append(src)
+                return found, {"User-Agent": ua, "Referer": final_url}
         except Exception:
             continue
 
-    for iframe_url in iframes[:3]:
-        try:
-            final_url, ctype, raw = fetch_html(iframe_url, USER_AGENTS[-1])
-            if "video/" in ctype.lower():
-                return final_url
-            found = extract_from_html(final_url, raw)
-            if found:
-                return found
-        except Exception:
-            continue
-    raise ValueError("Website ne video stream block kar rakhi hai.")
+    on_progress(35, "opening headless chrome", "--", "--")
+    media_url, hdrs = sniff_with_chromium(page_url)
+    if media_url:
+        return media_url, hdrs
+
+    raise ValueError("Is link par koi playable video nahi mili.")
 
 def download_media(url: str, mode: str, quality: str, uid: str, on_progress) -> str:
     out = os.path.join(DOWNLOAD_DIR, f"{uid}.%(ext)s")
@@ -123,7 +187,7 @@ def download_media(url: str, mode: str, quality: str, uid: str, on_progress) -> 
         "outtmpl": out,
         "noplaylist": True,
         "quiet": True,
-        "http_headers": {"User-Agent": USER_AGENTS[-1], "Referer": url},
+        "http_headers": {"User-Agent": MOBILE_UA, "Referer": url},
         "geo_bypass": True,
         "progress_hooks": [hook],
     }
@@ -144,14 +208,12 @@ def download_media(url: str, mode: str, quality: str, uid: str, on_progress) -> 
         except Exception:
             continue
 
-    on_progress(25, "deep scanning webpage", "--", "--")
-    media_url = scrape_direct_video(url)
+    media_url, dl_headers = scrape_direct_video(url, on_progress)
     raw_mp4 = os.path.join(DOWNLOAD_DIR, f"{uid}.mp4")
-    dl_headers = {"User-Agent": USER_AGENTS[-1], "Referer": url}
 
-    if ".m3u8" in media_url:
-        on_progress(50, "recording stream", "--", "--")
-        hdr_str = f"User-Agent: {USER_AGENTS[-1]}\r\nReferer: {url}\r\n"
+    if ".m3u8" in media_url.lower() or ".mpd" in media_url.lower():
+        on_progress(60, "recording video stream", "--", "--")
+        hdr_str = "".join(f"{k}: {v}\r\n" for k, v in dl_headers.items())
         subprocess.run(["ffmpeg", "-y", "-headers", hdr_str, "-i", media_url, "-c", "copy", raw_mp4], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         with requests.get(media_url, headers=dl_headers, stream=True, timeout=60) as r:
