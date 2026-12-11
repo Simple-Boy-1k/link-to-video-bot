@@ -1,11 +1,16 @@
 {
   "name": "link-to-video-bot",
-  "description": "Telegram Link to Video (MP4) and Audio (MP3) Downloader Bot",
+  "description": "Premium Telegram Link to Video & Audio Downloader Bot",
   "repository": "https://github.com/Simple-Boy-1k/link-to-video-bot",
   "env": {
     "BOT_TOKEN": { "description": "@BotFather se mila Bot Token daalein", "required": true },
     "OWNER_ID": { "description": "Apni numeric Telegram User ID daalein", "required": true },
-    "OWNER_USERNAME": { "description": "Owner Username bina @ ke", "value": "Sarkar_owner1k", "required": false }
+    "OWNER_USERNAME": { "description": "Owner Username bina @ ke", "value": "Sarkar_owner1k", "required": false },
+    "START_IMG": { "description": "Start DP photo ka direct link (khali chhodenge to bot ki khud ki DP lagegi)", "value": "", "required": false },
+    "CHANNEL_URL": { "description": "Apne Telegram Channel ka link (jaise https://t.me/yourchannel)", "value": "https://t.me/Sarkar_owner1k", "required": false },
+    "CHANNEL_ID": { "description": "Channel ID (-100...) agar strict join check lagana ho", "value": "", "required": false },
+    "GROUP_URL": { "description": "Apne Telegram Group ka link (jaise https://t.me/yourgroup)", "value": "", "required": false },
+    "GROUP_ID": { "description": "Group ID (-100...) agar strict join check lagana ho", "value": "", "required": false }
   },
   "buildpacks": [
     { "url": "heroku/python" },
