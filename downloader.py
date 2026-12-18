@@ -394,3 +394,5 @@ def handle_large_file(fpath: str, mode: str, on_progress):
         os.remove(fpath)
         return None, r.text.strip()
     raise ValueError(f"File {size_mb:.1f} MB ki hai aur cloud upload fail ho gaya.")
+
+from cookie_helper import get_cookie_file
