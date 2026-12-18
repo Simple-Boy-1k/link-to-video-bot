@@ -1,6 +1,2 @@
 python-telegram-bot>=21.10
-yt-dlp[default]
-curl-cffi
-requests
-beautifulsoup4
-playwright
+yt-dlp
